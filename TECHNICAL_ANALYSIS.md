@@ -2,29 +2,37 @@
 
 ## Candidate 3 — entry-length validation
 
-### Reported source locations
+### Confirmed source behavior at the supplied revision
 
-- `src/reflection.cpp:786-791` — ordinary `Verify` entry point.
-- `src/reflection.cpp:794-800` — `VerifySizePrefixed` entry point.
-- `include/flatbuffers/buffer.h:205` and `:215` — root helper reads.
-- `include/flatbuffers/reflection.h:99` — reported reflection helper/call path.
+- `src/reflection.cpp` — both public reflection verifier entry points construct a `Verifier` and then retrieve the root object.
+- `include/flatbuffers/buffer.h` — `GetMutableRoot` returns null for a null pointer before dereferencing, but reads a `uoffset_t` without knowing the caller's supplied length.
+- `include/flatbuffers/buffer.h` — the size-prefixed root helpers advance the pointer by `sizeof(SizeT)` before the lower-level root helper's null check.
+- `include/flatbuffers/reflection.h` — `GetAnyRoot` and `GetAnySizePrefixedRoot` forward to those helpers.
 
-**Line numbers are from the supplied candidate notes and may drift. Confirm them against the exact reference commit before citing them upstream.**
+Line numbers can drift; confirm them against the exact reference commit when preparing an upstream report.
 
 ## Ordinary verification path
 
-The reported issue is that `Verify` calls `GetAnyRoot(buf)` without first validating:
+The reported path is:
 
-- `buf != nullptr`
-- `length >= sizeof(uoffset_t)`
+`Verify` → `GetAnyRoot(buf)` → `GetRoot` / `GetMutableRoot` → root-offset scalar read.
 
-The root helper then reads the root offset. A 0–3 byte input cannot contain a complete 4-byte `uoffset_t`.
+The generic root helper already checks null. The memory-safety issue is that it does not know the supplied length: a non-null buffer shorter than `sizeof(uoffset_t)` can be read as though it held a complete root offset.
 
 ## Size-prefixed verification path
 
-The reported issue is that `VerifySizePrefixed` calls `GetAnySizePrefixedRoot(buf)` without checking that the supplied length covers the size prefix and root offset. The notes further identify pointer arithmetic before a null check in `GetMutableSizePrefixedRoot`.
+The reported path is:
 
-Inspect the actual helper implementation and exact required byte count in the target revision. The fix must validate before pointer arithmetic and scalar reads.
+`VerifySizePrefixed` → `GetAnySizePrefixedRoot(buf)` → size-prefixed root helper → root-offset scalar read at `buf + sizeof(uoffset_t)`.
+
+The size-prefixed helper performs pointer arithmetic before the lower-level null check. It also requires enough bytes for both the size prefix and root offset. The reflection verifier should validate `buf` and the minimum length before calling this helper.
+
+## Proposed minimum sizes
+
+- Ordinary buffer: at least `sizeof(uoffset_t)` bytes to read the root offset.
+- Size-prefixed buffer: at least `2 * sizeof(uoffset_t)` bytes to hold the size prefix and root offset.
+
+These checks address the described entry-point read. They do not replace the verifier's subsequent validation of the referenced table and its fields.
 
 ## Threat model Q1–Q6
 

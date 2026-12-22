@@ -1,0 +1,27 @@
+diff --git a/src/reflection.cpp b/src/reflection.cpp
+--- a/src/reflection.cpp
++++ b/src/reflection.cpp
+@@ -786,6 +786,10 @@
+ bool Verify(const reflection::Schema& schema, const reflection::Object& root,
+             const uint8_t* const buf, const size_t length,
+             const uoffset_t max_depth, const uoffset_t max_tables) {
++  // The root offset is a uoffset_t at the beginning of an ordinary buffer.
++  // Validate the input before GetAnyRoot() reads it.
++  if (!buf || length < sizeof(uoffset_t)) return false;
++
+   Verifier v(buf, length, max_depth, max_tables);
+   return VerifyObject(v, schema, root, flatbuffers::GetAnyRoot(buf),
+                       /*required=*/true);
+@@ -794,6 +798,11 @@
+ bool VerifySizePrefixed(const reflection::Schema& schema,
+                         const reflection::Object& root,
+                         const uint8_t* const buf, const size_t length,
+                         const uoffset_t max_depth, const uoffset_t max_tables) {
++  // A size-prefixed buffer stores the size prefix followed by the root offset.
++  // GetAnySizePrefixedRoot() advances by one uoffset_t and reads the next one.
++  constexpr size_t kMinSizePrefixedLength = 2 * sizeof(uoffset_t);
++  if (!buf || length < kMinSizePrefixedLength) return false;
++
+   Verifier v(buf, length, max_depth, max_tables);
+   return VerifyObject(v, schema, root, flatbuffers::GetAnySizePrefixedRoot(buf),
+                       /*required=*/true);

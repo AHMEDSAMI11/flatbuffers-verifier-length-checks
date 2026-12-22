@@ -15,11 +15,11 @@
 
 ## 1. Summary
 
-The supplied analysis identifies missing minimum-length and null-pointer validation in the reflection verifier entry points.
+The supplied analysis identifies missing minimum-input-length validation in the reflection verifier entry points.
 
-The ordinary verification path reportedly obtains a root pointer through `GetAnyRoot(buf)` without first proving that the input pointer is non-null and that the supplied length contains a complete root-offset field. The size-prefixed path reportedly obtains a size-prefixed root without establishing that the input contains the required prefix and root-offset bytes.
+The ordinary verification path obtains the root object through `GetAnyRoot(buf)`. The helper has a null-pointer guard in the underlying `GetMutableRoot` implementation, but it does not know the caller-supplied length and reads a complete `uoffset_t` from the buffer. A non-null input shorter than `sizeof(uoffset_t)` can therefore trigger an out-of-bounds read.
 
-The reported consequence is a 4-byte scalar read from an input that may be shorter than the required data. For size-prefixed input, the root-offset read is reported at `buf + sizeof(uoffset_t)`. Exact call paths and line numbers must be checked against the target commit before submission.
+The size-prefixed path obtains the root through `GetAnySizePrefixedRoot(buf)`. The underlying size-prefixed helper advances the pointer by one `uoffset_t` before reaching the lower-level root helper. The entry point must reject null and undersized inputs before that pointer arithmetic and before the root-offset read. A size-prefixed buffer must contain both the size-prefix field and the root-offset field.
 
 ## 2. Affected code paths
 
@@ -27,17 +27,17 @@ The reported consequence is a 4-byte scalar read from an input that may be short
 
 Reported path:
 
-`flatbuffers::Verify` → `GetAnyRoot(buf)` → `GetMutableRoot` → `ReadScalar<uoffset_t>(buf)`
+`flatbuffers::Verify` → `GetAnyRoot(buf)` → `GetRoot` / `GetMutableRoot` → `ReadScalar<uoffset_t>(buf)`
 
-The entry point should reject a null pointer and any length smaller than `sizeof(uoffset_t)` before reading the root offset.
+The root helper checks for null, but it cannot validate the caller's length. The verifier entry point must reject `length < sizeof(uoffset_t)` before retrieving the root.
 
 ### Size-prefixed buffer
 
 Reported path:
 
-`flatbuffers::VerifySizePrefixed` → `GetAnySizePrefixedRoot(buf)` → size-prefixed root helper → scalar read at the root-offset location.
+`flatbuffers::VerifySizePrefixed` → `GetAnySizePrefixedRoot(buf)` → `GetSizePrefixedRoot` / `GetMutableSizePrefixedRoot` → root-offset read at `buf + sizeof(uoffset_t)`.
 
-The entry point should establish that the buffer includes the complete size prefix and root offset before accessing either field. The supplied notes further report pointer arithmetic before a null check in `GetMutableSizePrefixedRoot`; inspect the helper in the target revision and ensure validation precedes pointer arithmetic.
+The size-prefixed helpers perform pointer arithmetic before the lower-level `GetMutableRoot` null guard can run. The entry point must reject null and any length smaller than two `uoffset_t` fields before calling the helper.
 
 ## 3. Attacker-controlled input
 
@@ -45,7 +45,7 @@ The attacker controls the byte sequence and its length when an application passe
 
 Reported malformed cases:
 
-- `Verify`: lengths 0–3.
+- `Verify`: non-null lengths 0–3.
 - `VerifySizePrefixed`: null/empty input and a 4-byte prefix-only input.
 
 Application-level exploitability requires an actual untrusted-input path to the affected API.
@@ -63,27 +63,28 @@ These are **reported observations from the supplied notes**. They have not been 
 
 ## 5. Root cause
 
-The verifier entry points reportedly delegate to root-access helpers before enforcing the minimum input size. Those helpers read a `uoffset_t` (4 bytes) from the input. The caller-provided length does not constrain a raw pointer read unless the entry point validates the pointer and length first.
+The verifier entry points delegate to root-access helpers before enforcing minimum input length. Those helpers read a `uoffset_t` (4 bytes) from the input. The caller-provided length does not constrain a raw pointer read unless the verifier entry point validates it first.
+
+For the ordinary path, null is already handled by the generic root helper; the missing check is the length of a non-null input. For the size-prefixed path, the entry point must also reject null before helper-level pointer arithmetic.
 
 ## 6. Remediation
 
 At each public entry point:
 
-1. Reject a null input pointer before pointer arithmetic or dereference.
+1. Reject a null input pointer before any pointer arithmetic or dereference.
 2. For ordinary buffers, reject `length < sizeof(uoffset_t)`.
-3. For size-prefixed buffers, reject lengths too small to contain the full required prefix and root-offset representation.
-4. Ensure size-prefixed helpers do not perform pointer arithmetic on null pointers before checking them.
-5. Add regression tests for all truncated lengths and valid minimal buffers.
-6. Preserve existing behavior for valid inputs.
+3. For size-prefixed buffers, reject lengths smaller than `2 * sizeof(uoffset_t)` before obtaining the size-prefixed root.
+4. Add regression tests for null, zero-length, truncated, prefix-only, and valid inputs.
+5. Preserve existing behavior for valid inputs.
 
-Confirm the exact required byte count from the target source definitions and serialized format before implementing the check; do not guess constants.
+A proposed diff is included at [PATCH/verifier-entry-length-checks.patch](PATCH/verifier-entry-length-checks.patch). The generic size-prefixed helper APIs are not modified by that entry-point patch.
 
 ## 7. Validation criteria
 
 A proposed fix should be accepted only when:
 
 - Malformed cases return false without sanitizer findings or process crashes.
-- Null-pointer cases are handled according to the public API contract.
+- Null-pointer cases are handled safely.
 - Valid ordinary and size-prefixed buffers still verify successfully.
 - The complete upstream test suite passes.
 - ASan and, where available, UBSan builds pass.
